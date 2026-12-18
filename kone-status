@@ -3,21 +3,95 @@
 
 Reads the file written by kone-daemon. If the daemon has not reported yet
 (or the cache is empty/unreadable), prints 'No data'. Always exits 0 so it
-is safe to use in status bars and other polled consumers."""
+is safe to use in status bars and other polled consumers.
 
+With --waybar, prints Waybar JSON with a CSS class based on battery level.
+"""
+
+import json
 import os
+import re
 import sys
 
-CACHE_FILE = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}") + "/kone_battery_live.txt"
+GREEN_AT = 50
+ORANGE_AT = 20
+COLOR_STOPS = (
+    (0, (0xF3, 0x8B, 0xA8)),    # red
+    (15, (0xFA, 0xB3, 0x87)),   # orange
+    (30, (0xE2, 0xE3, 0x8E)),   # greenish yellow
+    (100, (0x16, 0xA3, 0x4A)),   # deep green
+)
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+CACHE_FILE = f"{RUNTIME_DIR}/kone_battery_live.txt"
+
+
+def read_status():
+    try:
+        with open(CACHE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def level_color(percent):
+    percent = max(0, min(100, percent))
+    for (p0, c0), (p1, c1) in zip(COLOR_STOPS, COLOR_STOPS[1:]):
+        if p0 <= percent <= p1:
+            t = (percent - p0) / (p1 - p0)
+            rgb = tuple(round(a + (b - a) * t) for a, b in zip(c0, c1))
+            return "#%02x%02x%02x" % rgb
+    return "#%02x%02x%02x" % COLOR_STOPS[-1][1]
+
+
+def waybar_class(status, percent):
+    if percent is not None:
+        if percent >= GREEN_AT:
+            return "green"
+        if percent >= ORANGE_AT:
+            return "orange"
+        return "red"
+    if "charging" in status.lower():
+        return "charging"
+    return "nodata"
+
+
+def format_waybar(status):
+    status = status or "No data"
+    match = re.search(r"(\d+)\s*%", status)
+    percent = int(match.group(1)) if match else None
+    if percent is not None and not 0 <= percent <= 100:
+        percent = None
+
+    css_class = waybar_class(status, percent)
+    text = status
+    if percent is not None and match is not None:
+        color = level_color(percent)
+        value = match.group(0)
+        text = (
+            f"{status[:match.start()]}"
+            f'<span foreground="{color}">{value}</span>'
+            f"{status[match.end():]}"
+        )
+
+    return json.dumps(
+        {
+            "text": text,
+            "class": css_class,
+        }
+    )
 
 
 def main():
-    try:
-        with open(CACHE_FILE) as f:
-            status = f.read().strip()
-    except OSError:
-        status = ""
-    print(status or "No data")
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        print("Usage: kone-status [--waybar]")
+        return
+
+    status = read_status()
+    if "--waybar" in sys.argv[1:]:
+        print(format_waybar(status))
+    else:
+        print(status or "No data")
 
 
 if __name__ == "__main__":

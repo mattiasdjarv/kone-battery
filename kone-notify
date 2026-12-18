@@ -1,12 +1,27 @@
 #!/usr/bin/env python3
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 
-CACHE_FILE = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}") + "/kone_battery_live.txt"
-LOW_THRESHOLD = int(os.environ.get("KONE_LOW_THRESHOLD", "20"))
-POLL_INTERVAL = int(os.environ.get("KONE_POLL_INTERVAL", "30"))
+
+def env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"Kone notify: {name} must be an integer, got {raw!r}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+CACHE_FILE = f"{RUNTIME_DIR}/kone_battery_live.txt"
+LOW_THRESHOLD = env_int("KONE_LOW_THRESHOLD", 20)
+POLL_INTERVAL = env_int("KONE_POLL_INTERVAL", 30)
 
 
 def read_status():
@@ -17,6 +32,15 @@ def read_status():
             return f.read().strip() or None
     except OSError:
         return None
+
+
+def parse_status(status):
+    match = re.search(r"(\d+)\s*%", status)
+    percent = int(match.group(1)) if match else None
+    if percent is not None and not 0 <= percent <= 100:
+        percent = None
+    charging = "charging" in status.lower()
+    return percent, charging
 
 
 def notify(message, urgent=False):
@@ -33,41 +57,66 @@ def notify(message, urgent=False):
         print("notify-send not found; install libnotify", file=sys.stderr)
 
 
-def main():
-    last_status = None
-    low_notified = False
-    charging_notified = False
+class Notifier:
+    def __init__(self, threshold):
+        self.threshold = threshold
+        self.last_status = None
+        self.was_charging = False
+        self.low_notified = False
 
-    print(f"Kone notify: watching every {POLL_INTERVAL}s, low threshold {LOW_THRESHOLD}%")
+    def update(self, status):
+        if not status or status == self.last_status:
+            return None
+        self.last_status = status
+
+        percent, charging = parse_status(status)
+        message = None
+
+        if charging and not self.was_charging:
+            message = ("Charging", False)
+        self.was_charging = charging
+
+        if charging:
+            self.low_notified = False
+        elif percent is not None:
+            if percent < self.threshold:
+                if not self.low_notified:
+                    message = (f"Battery low: {percent}%", True)
+                    self.low_notified = True
+            else:
+                self.low_notified = False
+
+        return message
+
+
+def main():
+    if not 0 <= LOW_THRESHOLD <= 100:
+        print("Kone notify: KONE_LOW_THRESHOLD must be between 0 and 100", file=sys.stderr)
+        return 2
+    if POLL_INTERVAL <= 0:
+        print("Kone notify: KONE_POLL_INTERVAL must be greater than 0", file=sys.stderr)
+        return 2
+    if shutil.which("notify-send") is None:
+        print("Kone notify: notify-send not found; install libnotify", file=sys.stderr)
+        return 1
+
+    notifier = Notifier(LOW_THRESHOLD)
+
+    print(
+        f"Kone notify: watching every {POLL_INTERVAL}s, low threshold {LOW_THRESHOLD}%",
+        flush=True,
+    )
 
     while True:
-        status = read_status()
-        if status and status != last_status:
-            last_status = status
-
-            if status == "Charging":
-                if not charging_notified:
-                    notify("Charging")
-                    charging_notified = True
-                low_notified = False
-            elif status.endswith("%"):
-                charging_notified = False
-                try:
-                    pct = int(status[:-1])
-                except ValueError:
-                    continue
-                if pct < LOW_THRESHOLD:
-                    if not low_notified:
-                        notify(f"Battery low: {pct}%", urgent=True)
-                        low_notified = True
-                else:
-                    low_notified = False
-
+        result = notifier.update(read_status())
+        if result is not None:
+            message, urgent = result
+            notify(message, urgent=urgent)
         time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(0)

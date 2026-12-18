@@ -127,21 +127,39 @@ check_udev_needed() {
     return
   }
   python3 - <<'PY' 2>/dev/null || echo "unknown"
-import hid, sys
-try:
-    found = False
-    for d in hid.enumerate(0x1E7D, 0x2C8E):
-        if d.get("usage_page") in (0xFF00, 0xFF01):
-            found = True
-            hid.device().open_path(d["path"])
-    print("not_needed" if found else "unknown")
-except OSError as e:
-    if getattr(e, "errno", None) in (13, 1):
-        print("needed")
-    else:
-        print("unknown")
-except Exception:
+import hid, os, sys
+
+targets = (
+    (0x1E7D, 0x2C8E, (0xFF00, 0xFF01)),
+    (0x1E7D, 0x2C92, (0xFF13,)),
+)
+paths = []
+for vid, pid, pages in targets:
+    for d in hid.enumerate(vid, pid):
+        if d.get("usage_page") in pages and d["path"] not in paths:
+            paths.append(d["path"])
+
+if not paths:
     print("unknown")
+    sys.exit(0)
+
+permission_denied = False
+for path in paths:
+    device = hid.device()
+    try:
+        device.open_path(path)
+    except OSError as e:
+        if getattr(e, "errno", None) in (13, 1) or (
+            os.path.exists(path) and not os.access(path, os.R_OK)
+        ):
+            permission_denied = True
+        continue
+    else:
+        device.close()
+        print("not_needed")
+        sys.exit(0)
+
+print("needed" if permission_denied else "unknown")
 PY
 }
 
@@ -154,27 +172,29 @@ install_hidapi() {
   fi
 
   local id=""
+  local id_like=""
   if [[ -r /etc/os-release ]]; then
     # shellcheck source=/dev/null
     . /etc/os-release
-    id="$ID"
+    id="${ID:-}"
+    id_like="${ID_LIKE:-}"
   fi
 
-  case "$id" in
-  arch | manjaro | endeavouros | garuda | cachyos | arcolinux | artix | archcraft)
+  case " $id $id_like " in
+  *" arch "* | *" manjaro "* | *" endeavouros "* | *" garuda "* | *" cachyos "* | *" arcolinux "* | *" artix "* | *" archcraft "*)
     warn "hidapi not importable. Install with pacman:"
     info "sudo pacman -S python-hidapi"
     info "(pip --user on Arch does not put packages on sys.path)"
     SUMMARY_HIDAPI="✗ Missing — run: sudo pacman -S python-hidapi"
     return 1
     ;;
-  debian | ubuntu | pop | linuxmint | elementary | zorin)
+  *" debian "* | *" ubuntu "* | *" pop "* | *" linuxmint "* | *" elementary "* | *" zorin "*)
     warn "hidapi not importable. Install with apt:"
     info "sudo apt install python3-hidapi"
     SUMMARY_HIDAPI="✗ Missing — run: sudo apt install python3-hidapi"
     return 1
     ;;
-  fedora | nobara | rhel | centos | rocky | almalinux)
+  *" fedora "* | *" nobara "* | *" rhel "* | *" centos "* | *" rocky "* | *" almalinux "*)
     warn "hidapi not importable. Install with dnf:"
     info "sudo dnf install python3-hidapi"
     SUMMARY_HIDAPI="✗ Missing — run: sudo dnf install python3-hidapi"
@@ -226,17 +246,24 @@ section "Background daemon"
 if ((SKIP_SYSTEMD)); then
   warn "Systemd service skipped (--no-systemd)"
 elif ! command -v systemctl >/dev/null 2>&1 ||
-  ! systemctl --user --version >/dev/null 2>&1; then
+  ! systemctl --user show-environment >/dev/null 2>&1; then
   warn "systemd user services unavailable on this system"
   info "Start the daemon manually via your WM autostart or a .desktop file"
 elif ask "Set up a systemd user service so kone-daemon starts on login?" N; then
   mkdir -p "$SERVICEDIR"
-  sed "s|%h/|$PREFIX/|" "$HERE/kone-daemon.service" >"$SERVICEDIR/kone-daemon.service"
-  systemctl --user daemon-reload
-  systemctl --user enable --now kone-daemon.service
-  success "Service installed and started"
-  info "Check status: systemctl --user status kone-daemon"
-  SUMMARY_DAEMON="✓ Enabled (systemd)"
+  service_content="$(<"$HERE/kone-daemon.service")"
+  printf '%s\n' "${service_content//\%h\//$PREFIX/}" >"$SERVICEDIR/kone-daemon.service"
+  if systemctl --user daemon-reload &&
+    systemctl --user enable kone-daemon.service &&
+    systemctl --user restart kone-daemon.service; then
+    success "Service installed and started"
+    info "Check status: systemctl --user status kone-daemon"
+    SUMMARY_DAEMON="✓ Enabled (systemd)"
+  else
+    warn "Service file installed but systemd could not enable/start it"
+    info "Service file: $SERVICEDIR/kone-daemon.service"
+    SUMMARY_DAEMON="! Installed, failed to start"
+  fi
 else
   warn "Systemd service skipped"
   info "The daemon must still run for the other scripts to work."
@@ -279,9 +306,13 @@ else
   if ask "$udev_prompt" "$udev_default"; then
     if [[ -w /etc/udev/rules.d ]]; then
       cp "$HERE/99-kone-pro-air.rules" "$UDEV_FILE"
-      udevadm control --reload-rules
-      udevadm trigger
-      success "udev rule installed — unplug and replug the dongle"
+      if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules
+        udevadm trigger
+        success "udev rule installed — unplug and replug the device"
+      else
+        warn "udev rule installed, but udevadm not found; replug the device"
+      fi
       SUMMARY_UDEV="✓ Installed"
     else
       warn "Need root for /etc/udev/rules.d. Run manually:"
@@ -317,5 +348,5 @@ printf "${BOLD}%-20s${RESET} %s\n" "Daemon" "$SUMMARY_DAEMON"
 printf "${BOLD}%-20s${RESET} %s\n" "udev rule" "$SUMMARY_UDEV"
 
 printf '\n'
-info "Turn the mouse off and on, or unplug and replug the dongle to"
-  info "trigger the first battery packet. Then try:  kone-status"
+info "Move the mouse to wake it, or replug the dongle, then try:"
+info "  kone-status"

@@ -1,18 +1,38 @@
 #!/usr/bin/env python3
 
-import hid
-import time
+import errno
 import os
 import sys
+import time
+
+try:
+    import hid
+except ImportError:
+    print(
+        "Kone Daemon: Python module 'hid' (hidapi) is not installed.\n"
+        "Install it with your distro package (python3-hidapi or python-hidapi)\n"
+        "or with pip, then restart kone-daemon.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 VID = 0x1E7D
-PID = 0x2C8E
+PID_DONGLE = 0x2C8E
+PID_WIRED = 0x2C92
 
-CACHE_FILE = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}") + "/kone_battery_live.txt"
+TARGETS = (
+    (VID, PID_DONGLE, (0xFF00, 0xFF01)),
+    (VID, PID_WIRED, (0xFF13,)),
+)
+QUERY_INTERVAL = 30
+BATTERY_QUERY = [0x00, 0x90, 0x0A] + [0] * 62
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+CACHE_FILE = f"{RUNTIME_DIR}/kone_battery_live.txt"
 
 
 def write_cache(text):
-    tmp = CACHE_FILE + ".tmp"
+    tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
 
     with open(tmp, "w") as f:
         f.write(text + "\n")
@@ -20,53 +40,117 @@ def write_cache(text):
     os.replace(tmp, CACHE_FILE)
 
 
-def find_diagnostic_path():
-    for d in hid.enumerate(VID, PID):
-        if d["usage_page"] in (0xFF00, 0xFF01):
-            return d["path"]
+def find_diagnostic_paths():
+    paths = []
+    for vid, pid, usage_pages in TARGETS:
+        for d in hid.enumerate(vid, pid):
+            if d.get("usage_page") in usage_pages:
+                path = d["path"]
+                if path not in paths:
+                    paths.append(path)
+    return paths
 
+
+def is_permission_error(exc, path):
+    if isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (
+        errno.EACCES,
+        errno.EPERM,
+    ):
+        return True
+    # cython-hidapi can raise OSError("open failed") without an errno, so fall
+    # back to checking whether the node is actually readable.
+    return os.path.exists(path) and not os.access(path, os.R_OK)
+
+
+def parse_battery(response):
+    """Return (percent, charging) from a 90 0A reply; None where unknown."""
+    if len(response) < 6 or response[2] < 4 or response[4] == 0xEC:
+        return None, None
+
+    percent = None
+    if len(response) >= 11 and 0 <= response[10] <= 100:
+        percent = response[10]
+    elif 0 <= response[5] <= 100:
+        percent = response[5]
+
+    charging = len(response) >= 7 and response[6] == 0x01
+    return percent, charging
+
+
+def format_status(battery, charging):
+    if charging:
+        return f"{battery}% (charging)" if battery is not None else "Charging"
+    if battery is not None:
+        return f"{battery}%"
     return None
 
 
 def listen_loop():
-    last_status = None
-
-    print("Kone Daemon: Searching for mouse interface...")
+    print("Kone Daemon: Searching for mouse interface...", flush=True)
 
     while True:
-        path = find_diagnostic_path()
+        mouse = None
+        permission_denied = None
+        last_error = None
 
-        if not path:
-            time.sleep(2)
-            continue
+        for path in find_diagnostic_paths():
+            try:
+                device = hid.device()
+                device.open_path(path)
+                mouse = device
+                break
+            except Exception as e:
+                if is_permission_error(e, path):
+                    permission_denied = path
+                else:
+                    last_error = (path, e)
 
-        try:
-            mouse = hid.device()
-            mouse.open_path(path)
-        except Exception as e:
-            msg = str(e).lower()
-            if "permission" in msg or "access" in msg:
+        if mouse is None:
+            if permission_denied is not None:
                 print(
-                    f"Permission denied opening {path}. "
+                    f"Permission denied opening {os.fsdecode(permission_denied)}. "
                     "Install the udev rule from README.md (Permissions section).",
                     file=sys.stderr,
+                    flush=True,
                 )
                 time.sleep(10)
+            elif last_error is not None:
+                print(
+                    f"Failed to open {os.fsdecode(last_error[0])}: {last_error[1]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(2)
             else:
-                print(f"Failed to open {path}: {e}", file=sys.stderr)
                 time.sleep(2)
             continue
 
-        print("Kone Daemon: Connected")
+        print(f"Kone Daemon: Connected ({os.fsdecode(path)})", flush=True)
+        battery = None
+        charging = False
+        last_status = None
+        last_cache_error = None
+        query_enabled = True
+        next_query = 0.0
 
         try:
             while True:
+                now = time.monotonic()
+                if query_enabled and now >= next_query:
+                    try:
+                        mouse.write(BATTERY_QUERY)
+                    except Exception as e:
+                        print(
+                            f"Kone Daemon: Battery query failed: {e}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        query_enabled = False
+                    next_query = now + QUERY_INTERVAL
+
                 response = mouse.read(64, timeout_ms=500)
 
-                if not response:
-                    continue
-
-                if len(response) < 2:
+                if not response or len(response) < 2:
                     continue
 
                 if response[0] != 0x90:
@@ -74,26 +158,32 @@ def listen_loop():
 
                 sub_cmd = response[1]
 
-                status = None
+                # Battery packet / reply to the 90 0A query
+                if sub_cmd == 0x0A:
+                    percent, is_charging = parse_battery(response)
+                    if is_charging is None:
+                        continue
+                    if percent is not None:
+                        battery = percent
+                    charging = is_charging
+                else:
+                    continue
 
-                # Battery level packet
-                if sub_cmd == 0x0A and len(response) >= 6:
-                    battery = response[5]
-
-                    if 0 <= battery <= 100:
-                        status = f"{battery}%"
-
-                # Charging state packet
-                elif sub_cmd == 0x07 and len(response) >= 7:
-                    if response[6] == 0x0D:
-                        status = "Charging"
-
+                status = format_status(battery, charging)
                 if status and status != last_status:
-                    write_cache(status)
-                    last_status = status
+                    try:
+                        write_cache(status)
+                    except OSError as e:
+                        msg = f"Failed to write cache file {CACHE_FILE}: {e}"
+                        if msg != last_cache_error:
+                            print(msg, file=sys.stderr, flush=True)
+                            last_cache_error = msg
+                    else:
+                        last_status = status
+                        last_cache_error = None
 
         except Exception as e:
-            print(f"Disconnected: {e}")
+            print(f"Disconnected: {e}", flush=True)
 
             try:
                 mouse.close()
@@ -104,4 +194,8 @@ def listen_loop():
 
 
 if __name__ == "__main__":
-    listen_loop()
+    try:
+        listen_loop()
+    except KeyboardInterrupt:
+        print("\nKone Daemon: stopped")
+        sys.exit(0)

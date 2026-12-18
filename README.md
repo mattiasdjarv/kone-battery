@@ -2,19 +2,20 @@
 
 Battery monitor for the Roccat Kone Pro Air on Linux.
 
-I couldn't find anything that worked so I made this script. When in 2.4GHz wireless
-mode, the mouse exposes battery and charging state over a vendor HID
-interface that `upower` does not read. `kone-daemon` listens to it and
-writes the latest value to a per-user cache file. The other scripts read
-that file and put the value in a status bar, a tmux status line, a
-terminal command, or a desktop notification.
+I couldn't find anything that worked so I made this script. In 2.4GHz wireless
+mode (and over a USB cable), the mouse exposes battery and charging state over
+a vendor HID interface that `upower` does not read. `kone-daemon` listens to it,
+queries it for the current state, and writes the latest value to a per-user
+cache file. The other scripts read that file and put the value in a status bar,
+a tmux status line, a terminal command, or a desktop notification.
 
 It works for me. That is about all I can promise.
 
 ## Dependencies
 
-- `hidapi`, installed by `install.sh`
-- `notify-send`, only for the low-battery notification
+- Python `hidapi` module. `install.sh` checks for it and tells you how to
+  install it on common distros (or tries pip on unknown ones).
+- `notify-send`, only for `kone-notify` notifications
 
 ## Install
 
@@ -22,8 +23,9 @@ It works for me. That is about all I can promise.
     cd kone-battery
     ./install.sh
 
-The installer copies the scripts to `~/.local/bin/`, installs `hidapi`, and
-offers to set up a systemd user service and a udev rule. Both default to no.
+The installer copies the scripts to `~/.local/bin/`, checks for `hidapi`, and
+offers to set up a systemd user service (default no) and a udev rule (defaults
+to yes only if it detects your user cannot read the HID node, otherwise no).
 
     ./uninstall.sh
 
@@ -60,9 +62,20 @@ GNOME: drop a `.desktop` file into `~/.config/autostart/`.
 
     "modules-right": ["custom/kone"],
     "custom/kone": {
-        "exec": "~/.local/bin/kone-status",
+        "exec": "~/.local/bin/kone-status --waybar",
+        "return-type": "json",
         "interval": 5
     }
+
+`--waybar` emits JSON with the percentage wrapped in Pango markup for the
+level color, interpolated smoothly across every percentage: green at 100%,
+drifting toward greenish yellow around 30%, then through orange to red at
+0%. The icon and any `(charging)` suffix keep the normal module color. It
+also sets a CSS class (`green`, `orange`, `red`, `charging`, or `nodata`) if
+you want to style the module further in `style.css`.
+
+Without `--waybar`, `kone-status` still prints plain text for Polybar,
+i3blocks, tmux, and one-shot CLI use.
 
 ### Polybar
 
@@ -85,14 +98,17 @@ GNOME: drop a `.desktop` file into `~/.config/autostart/`.
 
     $ kone-status
     40%
+    # While charging:
+    $ kone-status
+    40% (charging)
     # Prints 'No data' if the daemon has not reported yet.
 
 ### Low-battery notification
 
-Add `kone-notify` to your autostart. Sends a notification when the battery
-drops below 20% and another when charging starts. Threshold and poll interval
-overrideable via `KONE_LOW_THRESHOLD` and `KONE_POLL_INTERVAL`. Needs
-`notify-send`.
+Add `kone-notify` to your autostart. Sends a notification the first time the
+battery drops below 20% and once when charging starts (no repeats while the
+status stays low/charging). Threshold and poll interval overrideable via
+`KONE_LOW_THRESHOLD` and `KONE_POLL_INTERVAL`. Needs `notify-send`.
 
 ## Permissions
 
@@ -107,15 +123,22 @@ Then unplug and replug the dongle.
 ## Compatibility
 
 I only have the Roccat Kone Pro Air, so that is all I know this works with.
-The protocol is undocumented and the daemon matches on USB vendor/product IDs
-`1e7d:2c8e`; other mice in the Kone family might too. If you try one, open an
-issue and let me know. Also, battery level is reported by the mouse in 10% increments.
+The protocol is undocumented and the daemon matches the vendor HID interfaces
+for the wireless dongle (`1e7d:2c8e`) and USB cable mode (`1e7d:2c92`); other
+mice in the Kone family might work too. If you try one, open an issue and let
+me know. Current firmware reports an exact percentage (the cache falls back to
+the mouse's 10%-step value if the exact percentage is unavailable), and charging
+state is read from the same battery reply.
 
 ## Troubleshooting
 
 If `kone-status` says `No data`:
 
-- The mouse sends a battery packet when it reconnects or wakes from standby. Unplug the dongle and replug it, or turn the mouse off and on.
+- The mouse sleeps after inactivity and ignores battery queries while asleep.
+  Move it to wake it; the daemon queries the battery on connect and periodically
+  afterwards, and also listens for unsolicited packets.
+- If it still shows `No data`, turn the mouse off and on, or unplug and replug
+  the dongle.
 - Check it is running: `pgrep -fl kone-daemon` or `systemctl --user status kone-daemon`
 - Read the logs: `journalctl --user -u kone-daemon -n 50` (systemd) or your window manager's startup log (WM autostart)
 

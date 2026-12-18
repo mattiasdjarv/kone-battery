@@ -102,10 +102,16 @@ fi
 section "Background daemon"
 if [[ -f "$SERVICEDIR/kone-daemon.service" ]]; then
   if ask "Remove the systemd user service?" Y; then
-    systemctl --user disable --now kone-daemon.service 2>/dev/null || true
-    rm -f "$SERVICEDIR/kone-daemon.service"
-    systemctl --user daemon-reload
-    success "Service removed"
+    if command -v systemctl >/dev/null 2>&1 &&
+      systemctl --user show-environment >/dev/null 2>&1; then
+      systemctl --user disable --now kone-daemon.service 2>/dev/null || true
+      rm -f "$SERVICEDIR/kone-daemon.service"
+      systemctl --user daemon-reload 2>/dev/null || true
+      success "Service removed"
+    else
+      rm -f "$SERVICEDIR/kone-daemon.service"
+      warn "systemd user bus unavailable; service file removed but not disabled"
+    fi
     SUMMARY_DAEMON="✓ Removed"
   else
     warn "Systemd service kept"
@@ -122,8 +128,10 @@ if [[ -f "$UDEV_FILE" ]]; then
   if ask "Remove udev rule $UDEV_FILE?" N; then
     if [[ -w /etc/udev/rules.d ]]; then
       rm -f "$UDEV_FILE"
-      udevadm control --reload-rules
-      udevadm trigger
+      if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules
+        udevadm trigger
+      fi
       success "udev rule removed"
       SUMMARY_UDEV="✓ Removed"
     else
